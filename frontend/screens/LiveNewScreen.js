@@ -6,6 +6,7 @@ import { useNavigation } from '@react-navigation/native';
 import { useIsFocused } from '@react-navigation/core';
 import Toast from 'react-native-toast-message';
 import * as SecureStore from 'expo-secure-store';
+import * as Speech from 'expo-speech';
 import useUserStore from '../stores/useUserStore';
 import api from '../utils/api';
 import { useCameraDevice, Camera, useFrameProcessor, useCameraPermission } from 'react-native-vision-camera';
@@ -56,7 +57,31 @@ const CHECK_TYPE_LABELS = {
   afternoon_out: { label: 'Après-midi', icon: 'weather-night',         color: 'red'   },
 };
 
-const LOOP_TICK_MS        = 1000;
+const LIVENESS_UI = {
+  prompt_liveness: {
+    text: 'Clignez des yeux ou tournez légèrement la tête',
+    icon: 'face-recognition',
+    bg: 'rgba(15, 23, 42, 0.82)',
+    border: '#38BDF8',
+    color: '#F8FAFC',
+  },
+  verified: {
+    text: 'Vérification en cours...',
+    icon: 'check-circle-outline',
+    bg: 'rgba(6, 78, 59, 0.88)',
+    border: '#34D399',
+    color: '#ECFDF5',
+  },
+  spoof: {
+    text: 'Écran ou photo détecté',
+    icon: 'alert-circle-outline',
+    bg: 'rgba(127, 29, 29, 0.90)',
+    border: '#F87171',
+    color: '#FEF2F2',
+  },
+};
+
+const LOOP_TICK_MS = 1000;
 
 /* ── component ───────────────────────────────────────────────────────────── */
 
@@ -64,17 +89,27 @@ export default function LiveNewScreen({ route }) {
   const username      = useUserStore((s) => s.username);
   const { classroom } = route.params || {};
 
-  const [facing, setFacing] = useState('front');
-  const [users,  setUsers]  = useState([]);
-  const [torch,  setTorch]  = useState(false);
-  const [now,    setNow]    = useState(new Date());
+  const [facing,         setFacing]         = useState('front');
+  const [users,          setUsers]          = useState([]);
+  const [torch,          setTorch]          = useState(false);
+  const [now,            setNow]            = useState(new Date());
+  const [livenessStatus, setLivenessStatus] = useState('idle');
 
-  const ws           = useRef(null);
-  const cameraRef    = useRef(null);
-  const facePresent  = useRef(false);
-  const isConnecting = useRef(false);
-  const faceDebounce = useRef(null);
+  const ws              = useRef(null);
+  const cameraRef       = useRef(null);
+  const facePresent     = useRef(false);
+  const isConnecting    = useRef(false);
+  const faceDebounce    = useRef(null);
   const usersClearTimer = useRef(null);
+  const cooldownTimer   = useRef(null);
+  const femaleVoiceId   = useRef(null);
+
+  // Liveness & single-frame lock refs
+  const isLiveVerified  = useRef(false);
+  const isProcessingRef = useRef(false);
+  const hasBlinked      = useRef(false);
+  const hasTurnedHead   = useRef(false);
+  const lastStatusRef   = useRef('idle');
 
   const isFocused  = useIsFocused();
   const navigation = useNavigation();
@@ -83,34 +118,123 @@ export default function LiveNewScreen({ route }) {
   const checkType = getCheckType(classroom);
   const checkMeta = CHECK_TYPE_LABELS[checkType] ?? CHECK_TYPE_LABELS.morning_in;
 
+  const updateLivenessUI = (nextStatus) => {
+    if (lastStatusRef.current !== nextStatus) {
+      lastStatusRef.current = nextStatus;
+      setLivenessStatus(nextStatus);
+    }
+  };
+
+  const resetLiveness = () => {
+    isLiveVerified.current = false;
+    hasBlinked.current     = false;
+    hasTurnedHead.current  = false;
+  };
+
+  const speakFrench = (phrase) => {
+    Speech.stop();
+    Speech.speak(phrase, {
+      language: 'fr-FR',
+      voice:    femaleVoiceId.current || undefined,
+      pitch:    1.08,
+      rate:     1.0,
+    });
+  };
+
+  /* ── load French female TTS voice ── */
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const voices = await Speech.getAvailableVoicesAsync();
+        const frVoices = voices.filter((v) =>
+          v.language?.toLowerCase().startsWith('fr')
+        );
+
+        const femaleMatch = frVoices.find((v) => {
+          const id = `${v.identifier} ${v.name}`.toLowerCase();
+          return (
+            id.includes('female') ||
+            id.includes('fra-x-fra') ||
+            id.includes('fra-x-vlf') ||
+            id.includes('amelie') ||
+            id.includes('audrey') ||
+            id.includes('marie')
+          );
+        });
+
+        if (mounted && (femaleMatch || frVoices[0])) {
+          femaleVoiceId.current = (femaleMatch || frVoices[0]).identifier;
+        }
+      } catch (e) {
+        console.warn('TTS voice lookup failed:', e);
+      }
+    })();
+
+    return () => {
+      mounted = false;
+      Speech.stop();
+    };
+  }, []);
+
   /* ── face detector ── */
   const { detectFaces, stopListeners } = useFaceDetector({
     performanceMode:    'accurate',
     landmarkMode:       'none',
-    classificationMode: 'none',
+    classificationMode: 'all',
     contourMode:        'none',
     minFaceSize:        0.25,
     trackingEnabled:    true,
   });
 
   const onFacesJS = useRef(
-    Worklets.createRunOnJS((count) => {
-      facePresent.current = count > 0;
+    Worklets.createRunOnJS((faceData) => {
+      if (!faceData) {
+        facePresent.current     = false;
+        isProcessingRef.current = false;
+        resetLiveness();
+        updateLivenessUI('idle');
+        setUsers([]);
 
-      if (count === 0) {
-        // Clear users after 3s of no face — gives time to read the chip
-        if (!usersClearTimer.current) {
-          usersClearTimer.current = setTimeout(() => {
-            setUsers([]);
-            usersClearTimer.current = null;
-          }, 1000);
-        }
-      } else {
-        // Face reappeared — cancel the pending clear
         if (usersClearTimer.current) {
           clearTimeout(usersClearTimer.current);
           usersClearTimer.current = null;
         }
+        return;
+      }
+
+      facePresent.current = true;
+      if (usersClearTimer.current) {
+        clearTimeout(usersClearTimer.current);
+        usersClearTimer.current = null;
+      }
+
+      // Pause new gesture checks while awaiting backend reply or during post-match cooldown
+      if (isProcessingRef.current) return;
+
+      if (!isLiveVerified.current && lastStatusRef.current !== 'spoof') {
+        updateLivenessUI('prompt_liveness');
+      }
+
+      const { leftEyeOpen, rightEyeOpen, yaw } = faceData;
+
+      // Method A: Natural blink
+      if (leftEyeOpen < 0.25 && rightEyeOpen < 0.25) {
+        hasBlinked.current = true;
+      }
+      const blinkPassed =
+        hasBlinked.current && leftEyeOpen > 0.75 && rightEyeOpen > 0.75;
+
+      // Method B: Slight head turn (> 15°) followed by facing forward (< 10°)
+      if (Math.abs(yaw) > 15) {
+        hasTurnedHead.current = true;
+      }
+      const headTurnPassed =
+        hasTurnedHead.current && Math.abs(yaw) < 10;
+
+      if (!isLiveVerified.current && (blinkPassed || headTurnPassed)) {
+        isLiveVerified.current = true;
+        updateLivenessUI('verified');
       }
     })
   ).current;
@@ -118,7 +242,16 @@ export default function LiveNewScreen({ route }) {
   const frameProcessor = useFrameProcessor((frame) => {
     'worklet';
     const faces = detectFaces(frame);
-    onFacesJS(faces.length);
+    if (faces.length === 0) {
+      onFacesJS(null);
+      return;
+    }
+    const f = faces[0];
+    onFacesJS({
+      leftEyeOpen:  f.leftEyeOpenProbability ?? 1,
+      rightEyeOpen: f.rightEyeOpenProbability ?? 1,
+      yaw:          f.yawAngle ?? 0,
+    });
   }, [detectFaces, onFacesJS]);
 
   /* ── permission ── */
@@ -138,6 +271,7 @@ export default function LiveNewScreen({ route }) {
       stopListeners();
       if (faceDebounce.current) clearTimeout(faceDebounce.current);
       if (usersClearTimer.current) clearTimeout(usersClearTimer.current);
+      if (cooldownTimer.current) clearTimeout(cooldownTimer.current);
     };
   }, []);
 
@@ -209,13 +343,46 @@ export default function LiveNewScreen({ route }) {
         try {
           const data = JSON.parse(event.data);
           const { status, message, users: matched } = data;
+
+          if (status === 'spoof_detected') {
+            speakFrench('Échec');
+            isProcessingRef.current = false;
+            setUsers([]);
+            resetLiveness();
+            updateLivenessUI('spoof');
+            setTimeout(() => {
+              if (facePresent.current && !isLiveVerified.current) {
+                updateLivenessUI('prompt_liveness');
+              }
+            }, 2500);
+            return;
+          }
+
           if (status === 'success') {
             setUsers(matched || []);
+            if (matched && matched.length > 0) {
+              speakFrench('Merci');
+              if (!cooldownTimer.current) {
+                cooldownTimer.current = setTimeout(() => {
+                  setUsers([]);
+                  resetLiveness();
+                  isProcessingRef.current = false;
+                  updateLivenessUI(facePresent.current ? 'prompt_liveness' : 'idle');
+                  cooldownTimer.current = null;
+                }, 1500);
+              }
+            } else {
+              resetLiveness();
+              isProcessingRef.current = false;
+              updateLivenessUI(facePresent.current ? 'prompt_liveness' : 'idle');
+            }
           } else if (status === 'error') {
+            isProcessingRef.current = false;
             Toast.show({ type: 'error', text1: '❌ ' + message, position: 'top', visibilityTime: 5000 });
             navigation.navigate('Home');
           }
         } catch (e) {
+          isProcessingRef.current = false;
           console.error('❌ Failed to parse WS message:', e);
         }
       };
@@ -226,11 +393,10 @@ export default function LiveNewScreen({ route }) {
       };
 
       ws.current.onclose = (e) => {
-        isConnecting.current = false;
+        isConnecting.current    = false;
+        isProcessingRef.current = false;
         console.log('🔌 WebSocket closed — code:', e.code, 'reason:', e.reason);
 
-        // 1000 = clean close (navigated away) — don't reconnect
-        // 1006 = abnormal drop — reconnect after 2s
         if (e.code !== 1000 && !cancelled) {
           console.log('🔄 Reconnecting in 1s...');
           reconnectTimer = setTimeout(openSocket, 1000);
@@ -247,26 +413,32 @@ export default function LiveNewScreen({ route }) {
     };
   }, [isFocused]);
 
-  /* ── Capture loop — runs while focused, gated by facePresent + throttle ── */
+  /* ── Capture loop — sends strictly 1 frame per verification ── */
   useEffect(() => {
     if (!isFocused) return;
 
-    const isSendingRef  = { current: false };
+    const isSendingRef = { current: false };
 
     const interval = setInterval(async () => {
       if (!facePresent.current)                      return;
+      if (!isLiveVerified.current)                   return;
       if (isSendingRef.current)                      return;
       if (!cameraRef.current)                        return;
       if (ws.current?.readyState !== WebSocket.OPEN) return;
 
-      isSendingRef.current = true;
+      isSendingRef.current    = true;
+      isLiveVerified.current  = false;
+      isProcessingRef.current = true;
 
       try {
         const snapshot = await cameraRef.current.takeSnapshot({
-          quality: 35, skipMetadata: true,
+          quality: 80, skipMetadata: true,
         });
 
-        if (ws.current?.readyState !== WebSocket.OPEN) return;
+        if (ws.current?.readyState !== WebSocket.OPEN) {
+          isProcessingRef.current = false;
+          return;
+        }
 
         ws.current.send(JSON.stringify({
           classroom_id: classroom.id,
@@ -279,6 +451,8 @@ export default function LiveNewScreen({ route }) {
         console.log(`📤 Frame sent, size: ${blob.size} bytes`);
       } catch (e) {
         console.error('❌ Frame capture error:', e.message);
+        isProcessingRef.current = false;
+        if (facePresent.current) isLiveVerified.current = true;
       } finally {
         isSendingRef.current = false;
       }
@@ -308,6 +482,8 @@ export default function LiveNewScreen({ route }) {
     );
   }
 
+  const activeLivenessUI = LIVENESS_UI[livenessStatus];
+
   return (
     <SafeAreaView style={s.container}>
 
@@ -323,10 +499,30 @@ export default function LiveNewScreen({ route }) {
             enableZoomGesture={true}
             photo={true}
           />
+
+          {livenessStatus !== 'idle' && activeLivenessUI && (
+            <View
+              pointerEvents="none"
+              style={[
+                s.livenessBadge,
+                {
+                  backgroundColor: activeLivenessUI.bg,
+                  borderColor:     activeLivenessUI.border,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name={activeLivenessUI.icon}
+                size={18}
+                color={activeLivenessUI.border}
+              />
+              <Text style={[s.livenessText, { color: activeLivenessUI.color }]}>
+                {activeLivenessUI.text}
+              </Text>
+            </View>
+          )}
         </View>
       )}
-
-      <View style={s.overlay} pointerEvents="none" />
 
       <View style={s.infoBar}>
         <View style={s.dateBlock}>
@@ -384,4 +580,18 @@ const s = StyleSheet.create({
   userChipText:    { color: '#fff', fontWeight: '700', fontSize: 14 },
   topControls:     { position: 'absolute', top: 30, left: 5, flexDirection: 'row', gap: 10, zIndex: 10 },
   ctrlBtn:         { backgroundColor: '#00000088', padding: 10, borderRadius: 30 },
+  livenessBadge:   {
+    position: 'absolute',
+    bottom: 18,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 999,
+    borderWidth: 1.5,
+    zIndex: 12,
+  },
+  livenessText:    { fontSize: 13, fontWeight: '600' },
 });

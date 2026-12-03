@@ -9,6 +9,11 @@ from insightface.app import FaceAnalysis
 from supabase import acreate_client
 from  routers import faceRouter
 from utils.cache import CooldownStore, EmbeddingStore
+from utils.antispoof import AntiSpoofDetector
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+ANTISPOOF_DIR = BASE_DIR / "models" / "antispoof"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -41,6 +46,10 @@ async def lifespan(app: FastAPI):
     app.state.cooldown_store = CooldownStore(supabase_client, cooldown_minutes=1)
     app.state.embedding_store = EmbeddingStore(supabase_client)
     app.state.face_app = face_app
+    app.state.antispoof_detector = AntiSpoofDetector(
+        model_2_7_path=str(ANTISPOOF_DIR / "miniFASNet_V2_2_7.onnx"),
+        model_4_0_path=str(ANTISPOOF_DIR / "miniFASNet_V2_4_0.onnx"),
+    )
     
     await app.state.cooldown_store.start()
     await app.state.embedding_store.start()

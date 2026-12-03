@@ -122,6 +122,7 @@ async def ws_recognize(ws: WebSocket, token: str = Query(...)):
     await ws.accept()
 
     face_app        = ws.app.state.face_app
+    spoof_detector  = ws.app.state.antispoof_detector
     db: AsyncClient = ws.app.state.supabase
     cooldown        = ws.app.state.cooldown_store
     embedding_store = ws.app.state.embedding_store 
@@ -171,11 +172,20 @@ async def ws_recognize(ws: WebSocket, token: str = Query(...)):
                     await ws.send_json({"status": "error", "message": "Image invalide"})
                     continue
 
-                faces   = face_app.get(img)
-                matches = set()
+                faces          = face_app.get(img)
+                matches        = set()
+                spoof_detected = False
                 await embedding_store.ensure_loaded(classroom_id)
 
                 for face in faces:
+                    # 1. Passive Anti-Spoof Gate on each detected face
+                    is_real, liveness_score = spoof_detector.predict(img, face.bbox)
+                    if not is_real:
+                        print(f"[WS] Spoof rejected (score={liveness_score:.3f})")
+                        spoof_detected = True
+                        continue
+
+                    # 2. Match embedding only for verified real faces
                     match_result = embedding_store.match(classroom_id, face.embedding.flatten())
                     if not match_result:
                         continue
@@ -199,10 +209,17 @@ async def ws_recognize(ws: WebSocket, token: str = Query(...)):
                     cooldown.mark_locally(classroom_id, student_id, checked_val)
                     print(f"[WS] Attendance marked: {name}")
 
-                await ws.send_json({
-                    "status": "success",
-                    "users":  list(matches),
-                })
+                # Alert the React Native app if a spoof was blocked and no real match succeeded
+                if spoof_detected and not matches:
+                    await ws.send_json({
+                        "status": "spoof_detected",
+                        "users":  [],
+                    })
+                else:
+                    await ws.send_json({
+                        "status": "success",
+                        "users":  list(matches),
+                    })
 
             except (ConnectionClosedOK, ConnectionClosedError) as e:
                 print(f"[WS] Client disconnected during processing: {e}")
