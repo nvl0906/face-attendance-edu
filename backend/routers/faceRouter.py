@@ -172,16 +172,28 @@ async def ws_recognize(ws: WebSocket, token: str = Query(...)):
                     await ws.send_json({"status": "error", "message": "Image invalide"})
                     continue
 
-                faces          = face_app.get(img)
-                matches        = set()
-                spoof_detected = False
+                faces           = face_app.get(img)
+                matches         = set()
+                spoof_detected  = False
+                distance_status = None   # too_close | too_far | off_center
                 await embedding_store.ensure_loaded(classroom_id)
 
                 for face in faces:
                     # 1. Passive Anti-Spoof Gate on each detected face
-                    is_real, liveness_score = spoof_detector.predict(img, face.bbox)
-                    if not is_real:
-                        print(f"[WS] Spoof rejected (score={liveness_score:.3f})")
+                    result = spoof_detector.predict(img, face.bbox)
+                    print(
+                        f"[WS] antispoof status={result.status} score={result.score:.3f} "
+                        f"p2.7={result.p_2_7:.3f} p4.0={result.p_4_0:.3f} "
+                        f"face_ratio={result.face_ratio:.3f} ctx={result.context_2_7:.2f}"
+                    )
+
+                    # Framing problem: not a spoof verdict, just ask the user to adjust
+                    if result.status in ("too_close", "too_far", "off_center"):
+                        if distance_status != "too_close":
+                            distance_status = result.status
+                        continue
+
+                    if not result.is_real:
                         spoof_detected = True
                         continue
 
@@ -213,6 +225,11 @@ async def ws_recognize(ws: WebSocket, token: str = Query(...)):
                 if spoof_detected and not matches:
                     await ws.send_json({
                         "status": "spoof_detected",
+                        "users":  [],
+                    })
+                elif distance_status and not matches:
+                    await ws.send_json({
+                        "status": distance_status,
                         "users":  [],
                     })
                 else:

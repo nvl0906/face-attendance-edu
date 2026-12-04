@@ -84,9 +84,41 @@ const LIVENESS_UI = {
     border: '#F87171',
     color: '#FEF2F2',
   },
+  too_close: {
+    text: 'Éloignez-vous un peu',
+    icon: 'arrow-collapse-all',
+    bg: 'rgba(120, 53, 15, 0.90)',
+    border: '#FBBF24',
+    color: '#FFFBEB',
+  },
+  too_far: {
+    text: 'Rapprochez-vous',
+    icon: 'arrow-expand-all',
+    bg: 'rgba(120, 53, 15, 0.90)',
+    border: '#FBBF24',
+    color: '#FFFBEB',
+  },
+  off_center: {
+    text: 'Centrez votre visage dans l’ovale',
+    icon: 'target',
+    bg: 'rgba(120, 53, 15, 0.90)',
+    border: '#FBBF24',
+    color: '#FFFBEB',
+  },
 };
 
+const DISTANCE_STATUSES = ['too_close', 'too_far', 'off_center'];
+
 const LOOP_TICK_MS = 1000;
+
+/* ── distance band (face size relative to the short side of the frame) ──────
+   Keep this slightly stricter than the server (MIN 0.25 / MAX 0.60) so honest
+   users are guided before the server ever has to reject them.                */
+const DIST_MIN           = 0.32;  // below → "too far"
+const DIST_MAX           = 0.55;  // above → "too close" (blocks the zoomed-replay attack)
+const CHECK_CENTER       = false; // enable after logging cx/cy to confirm they are 0–1 in your orientation
+const CENTER_TOL         = 0.20;  // allowed offset of face center from frame center
+const DIST_STABLE_FRAMES = 3;     // consecutive in-band frames before liveness starts
 
 /* ── component ───────────────────────────────────────────────────────────── */
 
@@ -127,6 +159,9 @@ export default function LiveNewScreen({ route }) {
   const hasBlinked      = useRef(false);
   const hasTurnedHead   = useRef(false);
   const lastStatusRef   = useRef('idle');
+  const distanceOk      = useRef(false);
+  const stableFrames    = useRef(0);
+  const holdUntil       = useRef(0);   // keeps a server-sent message visible for a moment
 
   const isFocused  = useIsFocused();
   const navigation = useNavigation();
@@ -140,6 +175,19 @@ export default function LiveNewScreen({ route }) {
       lastStatusRef.current = nextStatus;
       setLivenessStatus(nextStatus);
     }
+  };
+
+  const isHeld = () => Date.now() < holdUntil.current;
+
+  // Show a server verdict (spoof / distance) and keep it on screen for `ms`
+  const showHeldStatus = (status, ms = 2500) => {
+    holdUntil.current = Date.now() + ms;
+    updateLivenessUI(status);
+    setTimeout(() => {
+      holdUntil.current = 0;
+      if (!facePresent.current) updateLivenessUI('idle');
+      else if (!isLiveVerified.current) updateLivenessUI('prompt_liveness');
+    }, ms);
   };
 
   const resetLiveness = () => {
@@ -182,7 +230,7 @@ export default function LiveNewScreen({ route }) {
     landmarkMode:       'none',
     classificationMode: 'all',
     contourMode:        'none',
-    minFaceSize:        0.25,
+    minFaceSize:        0.15,
     trackingEnabled:    true,
   });
 
@@ -190,6 +238,8 @@ export default function LiveNewScreen({ route }) {
     Worklets.createRunOnJS((faceData) => {
       if (!faceData) {
         facePresent.current     = false;
+        distanceOk.current      = false;
+        stableFrames.current    = 0;
         isProcessingRef.current = false;
         resetLiveness();
         updateLivenessUI('idle');
@@ -208,14 +258,33 @@ export default function LiveNewScreen({ route }) {
         usersClearTimer.current = null;
       }
 
+      const { leftEyeOpen, rightEyeOpen, yaw, sizeRatio, cx, cy } = faceData;
+
+      // ── Distance / framing check ──
+      let distStatus = 'ok';
+      if (sizeRatio > DIST_MAX)       distStatus = 'too_close';
+      else if (sizeRatio < DIST_MIN)  distStatus = 'too_far';
+      else if (CHECK_CENTER && (Math.abs(cx - 0.5) > CENTER_TOL || Math.abs(cy - 0.5) > CENTER_TOL))
+                                      distStatus = 'off_center';
+
+      distanceOk.current   = distStatus === 'ok';
+      stableFrames.current = distanceOk.current ? stableFrames.current + 1 : 0;
+
       // Pause new gesture checks while awaiting backend reply or during post-match cooldown
       if (isProcessingRef.current) return;
 
-      if (!isLiveVerified.current && lastStatusRef.current !== 'spoof') {
-        updateLivenessUI('prompt_liveness');
+      if (!distanceOk.current) {
+        resetLiveness();                       // drop any half-done blink / head turn
+        if (!isHeld()) updateLivenessUI(distStatus);
+        return;
       }
 
-      const { leftEyeOpen, rightEyeOpen, yaw } = faceData;
+      // Require a few stable in-band frames before liveness starts
+      if (stableFrames.current < DIST_STABLE_FRAMES) return;
+
+      if (!isLiveVerified.current && !isHeld()) {
+        updateLivenessUI('prompt_liveness');
+      }
 
       // Method A: Natural blink
       if (leftEyeOpen < 0.25 && rightEyeOpen < 0.25) {
@@ -246,10 +315,20 @@ export default function LiveNewScreen({ route }) {
       return;
     }
     const f = faces[0];
+    const b = f.bounds;
+
+    // Orientation-agnostic: face size relative to the short side of the frame
+    const sizeRatio = Math.sqrt(b.width * b.height) / Math.min(frame.width, frame.height);
+    const cx = (b.x + b.width  / 2) / frame.width;
+    const cy = (b.y + b.height / 2) / frame.height;
+
     onFacesJS({
       leftEyeOpen:  f.leftEyeOpenProbability ?? 1,
       rightEyeOpen: f.rightEyeOpenProbability ?? 1,
       yaw:          f.yawAngle ?? 0,
+      sizeRatio,
+      cx,
+      cy,
     });
   }, [detectFaces, onFacesJS]);
 
@@ -348,12 +427,16 @@ export default function LiveNewScreen({ route }) {
             isProcessingRef.current = false;
             setUsers([]);
             resetLiveness();
-            updateLivenessUI('spoof');
-            setTimeout(() => {
-              if (facePresent.current && !isLiveVerified.current) {
-                updateLivenessUI('prompt_liveness');
-              }
-            }, 2500);
+            showHeldStatus('spoof', 2500);
+            return;
+          }
+
+          // Server-side distance / framing verdict (not a spoof): ask the user to adjust
+          if (DISTANCE_STATUSES.includes(status)) {
+            isProcessingRef.current = false;
+            setUsers([]);
+            resetLiveness();
+            showHeldStatus(status, 2000);
             return;
           }
 
@@ -420,6 +503,7 @@ export default function LiveNewScreen({ route }) {
 
     const interval = setInterval(async () => {
       if (!facePresent.current)                      return;
+      if (!distanceOk.current)                       return;
       if (!isLiveVerified.current)                   return;
       if (isSendingRef.current)                      return;
       if (!cameraRef.current)                        return;
@@ -433,6 +517,12 @@ export default function LiveNewScreen({ route }) {
         const snapshot = await cameraRef.current.takeSnapshot({
           quality: 80, skipMetadata: true,
         });
+
+        // User may have moved during the snapshot
+        if (!distanceOk.current) {
+          isProcessingRef.current = false;
+          return;
+        }
 
         if (ws.current?.readyState !== WebSocket.OPEN) {
           isProcessingRef.current = false;
@@ -495,9 +585,29 @@ export default function LiveNewScreen({ route }) {
             isActive={true}
             frameProcessor={frameProcessor}
             torch={torch ? 'on' : 'off'}
-            enableZoomGesture={true}
+            enableZoomGesture={false}
+            zoom={device.neutralZoom}
             photo={true}
           />
+
+          {/* Oval guide */}
+          <View style={s.guideWrap} pointerEvents="none">
+            <View
+              style={[
+                s.guideOval,
+                {
+                  borderColor:
+                    livenessStatus === 'prompt_liveness' || livenessStatus === 'verified'
+                      ? '#34D399'
+                      : livenessStatus === 'spoof'
+                      ? '#F87171'
+                      : livenessStatus === 'idle'
+                      ? 'rgba(255,255,255,0.5)'
+                      : '#FBBF24',
+                },
+              ]}
+            />
+          </View>
 
           {livenessStatus !== 'idle' && activeLivenessUI && (
             <View
@@ -593,4 +703,6 @@ const s = StyleSheet.create({
     zIndex: 12,
   },
   livenessText:    { fontSize: 13, fontWeight: '600' },
+  guideWrap:       { ...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'center' },
+  guideOval:       { width: '58%', aspectRatio: 0.78, borderRadius: 999, borderWidth: 3, borderStyle: 'dashed' },
 });
