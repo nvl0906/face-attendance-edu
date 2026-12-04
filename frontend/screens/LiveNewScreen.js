@@ -6,12 +6,17 @@ import { useNavigation } from '@react-navigation/native';
 import { useIsFocused } from '@react-navigation/core';
 import Toast from 'react-native-toast-message';
 import * as SecureStore from 'expo-secure-store';
-import * as Speech from 'expo-speech';
+import { useAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import useUserStore from '../stores/useUserStore';
 import api from '../utils/api';
 import { useCameraDevice, Camera, useFrameProcessor, useCameraPermission } from 'react-native-vision-camera';
 import { useFaceDetector } from 'react-native-vision-camera-face-detector';
 import { Worklets } from 'react-native-worklets-core';
+
+/* ── audio assets ────────────────────────────────────────────────────────── */
+// Make sure these files exist in your assets/sounds/ directory
+const MERCI_SOUND = require('../assets/sounds/merci.mp3');
+const ECHEC_SOUND = require('../assets/sounds/echec.mp3');
 
 /* ── helpers ─────────────────────────────────────────────────────────────── */
 
@@ -102,7 +107,19 @@ export default function LiveNewScreen({ route }) {
   const faceDebounce    = useRef(null);
   const usersClearTimer = useRef(null);
   const cooldownTimer   = useRef(null);
-  const femaleVoiceId   = useRef(null);
+
+  // Preload audio players for instant, zero-latency playback
+  const merciPlayer = useAudioPlayer(MERCI_SOUND);
+  const echecPlayer = useAudioPlayer(ECHEC_SOUND);
+
+  // Keep refs to players so WebSocket callbacks always access current instances
+  const merciPlayerRef = useRef(merciPlayer);
+  const echecPlayerRef = useRef(echecPlayer);
+
+  useEffect(() => {
+    merciPlayerRef.current = merciPlayer;
+    echecPlayerRef.current = echecPlayer;
+  }, [merciPlayer, echecPlayer]);
 
   // Liveness & single-frame lock refs
   const isLiveVerified  = useRef(false);
@@ -131,50 +148,32 @@ export default function LiveNewScreen({ route }) {
     hasTurnedHead.current  = false;
   };
 
-  const speakFrench = (phrase) => {
-    Speech.stop();
-    Speech.speak(phrase, {
-      language: 'fr-FR',
-      voice:    femaleVoiceId.current || undefined,
-      pitch:    1.08,
-      rate:     1.0,
-    });
+  const playFeedbackAudio = (type) => {
+    try {
+      const targetPlayer = type === 'merci' ? merciPlayerRef.current : echecPlayerRef.current;
+      const otherPlayer  = type === 'merci' ? echecPlayerRef.current : merciPlayerRef.current;
+
+      // Pause the other clip if currently playing
+      if (otherPlayer?.playing) {
+        otherPlayer.pause();
+      }
+
+      if (targetPlayer) {
+        targetPlayer.seekTo(0);
+        targetPlayer.play();
+      }
+    } catch (e) {
+      console.warn('Audio playback failed:', e);
+    }
   };
 
-  /* ── load French female TTS voice ── */
+  /* ── configure audio mode (plays through main speaker even in silent mode) ── */
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const voices = await Speech.getAvailableVoicesAsync();
-        const frVoices = voices.filter((v) =>
-          v.language?.toLowerCase().startsWith('fr')
-        );
-
-        const femaleMatch = frVoices.find((v) => {
-          const id = `${v.identifier} ${v.name}`.toLowerCase();
-          return (
-            id.includes('female') ||
-            id.includes('fra-x-fra') ||
-            id.includes('fra-x-vlf') ||
-            id.includes('amelie') ||
-            id.includes('audrey') ||
-            id.includes('marie')
-          );
-        });
-
-        if (mounted && (femaleMatch || frVoices[0])) {
-          femaleVoiceId.current = (femaleMatch || frVoices[0]).identifier;
-        }
-      } catch (e) {
-        console.warn('TTS voice lookup failed:', e);
-      }
-    })();
-
-    return () => {
-      mounted = false;
-      Speech.stop();
-    };
+    setAudioModeAsync({
+      playsInSilentMode: true,
+      allowsRecording: false,
+      interruptionMode: 'doNotMix',
+    }).catch((e) => console.warn('Audio mode config failed:', e));
   }, []);
 
   /* ── face detector ── */
@@ -345,7 +344,7 @@ export default function LiveNewScreen({ route }) {
           const { status, message, users: matched } = data;
 
           if (status === 'spoof_detected') {
-            speakFrench('Échec');
+            playFeedbackAudio('echec');
             isProcessingRef.current = false;
             setUsers([]);
             resetLiveness();
@@ -361,7 +360,7 @@ export default function LiveNewScreen({ route }) {
           if (status === 'success') {
             setUsers(matched || []);
             if (matched && matched.length > 0) {
-              speakFrench('Merci');
+              playFeedbackAudio('merci');
               if (!cooldownTimer.current) {
                 cooldownTimer.current = setTimeout(() => {
                   setUsers([]);
