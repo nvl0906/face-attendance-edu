@@ -1,6 +1,6 @@
 import {
   View, Text, StyleSheet, TouchableOpacity,
-  FlatList, StatusBar, SafeAreaView, ActivityIndicator, Alert
+  FlatList, StatusBar, SafeAreaView, ActivityIndicator, Alert, Switch
 } from 'react-native';
 import { useState, useEffect, use } from 'react';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
@@ -49,7 +49,6 @@ const HomeScreen = ({ navigation }) => {
     : 'ME';
 
   const [classrooms, setClassrooms] = useState([]);
-
   const [modalVisible, setModalVisible] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -63,14 +62,8 @@ const HomeScreen = ({ navigation }) => {
           text2: res.data.message,
           position: 'top',
         });
-        
-        if (form.name.trim()) {
-          setClassrooms(prev => [
-            ...prev,
-            { id: Date.now(), name: form.name.trim(), students: 0, room: 'TBD' },
-          ]);
-        }
       setModalVisible(false);
+      fetchClassrooms();
       } else if (res.data.status === 'error') {
         Toast.show({
           type: 'error',
@@ -102,6 +95,35 @@ const HomeScreen = ({ navigation }) => {
     }
   };
 
+  const handleToggleHoliday = async (item, value) => {
+    const setHoliday = (v) =>
+      setClassrooms(prev =>
+        prev.map(c => (c.id === item.id ? { ...c, isonholiday: v } : c))
+      );
+
+    setHoliday(value); // optimistic update
+
+    try {
+      const res = await api.patch(`/classroom/${item.id}/holiday`, { isonholiday: value });
+      if (res.data.status === 'success') {
+        Toast.show({ type: 'success', text1: '✅ SUCCÈS!', text2: res.data.message, position: 'top' });
+      } else {
+        setHoliday(!value); // rollback
+        Toast.show({ type: 'error', text1: '❌ ERREUR!', text2: res.data.message, position: 'top' });
+      }
+    } catch (err) {
+      setHoliday(!value); // rollback
+      if (err.status === 530 || err.status === 502) {
+        Toast.show({
+          type: 'error',
+          text1: '❌ SERVEUR INDISPONIBLE!',
+          text2: '❌ Veuillez réessayer ultérieurement!',
+          position: 'top',
+        });
+      }
+    }
+  };
+
   const renderClassroom = ({ item }) => {
     return (
       <TouchableOpacity
@@ -122,6 +144,16 @@ const HomeScreen = ({ navigation }) => {
               <Text style={styles.scheduleText}>{item.start_afternoon} – {item.end_afternoon}</Text>
             </View>
           )}
+          <View style={styles.holidayRow}>
+            <Text style={styles.holidayText}>En vacances</Text>
+            <Switch
+              value={!!item.isonholiday}
+              onValueChange={(v) => handleToggleHoliday(item, v)}
+              trackColor={{ false: '#d1d5db', true: '#c4b5fd' }}
+              thumbColor={item.isonholiday ? '#5b4fcf' : '#f4f4f5'}
+              style={{ transform: [{ scaleX: 0.8 }, { scaleY: 0.8 }] }}
+            />
+          </View>
         </View>
         <TouchableOpacity
           onPress={() => {
@@ -431,6 +463,16 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   scheduleText: {
+    fontSize: 11,
+    color: '#64748b',
+    fontWeight: '500',
+  },
+  holidayRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 2,
+  },
+  holidayText: {
     fontSize: 11,
     color: '#64748b',
     fontWeight: '500',

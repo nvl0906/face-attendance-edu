@@ -13,6 +13,7 @@ import HomeStudentScreen from './screens/HomeStudentScreen';
 import ClassroomScreen from './screens/ClassroomScreen';
 import LiveNewScreen from './screens/LiveNewScreen';
 import SettingsScreen from './screens/SettingsScreen';
+import StudentAttendanceScreen from './screens/StudentAttendanceScreen';
 import useThemeStore from './stores/useThemeStore';
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import useUserStore from './stores/useUserStore';
@@ -113,6 +114,7 @@ function MainTabs() {
         )
       )}
       <Tab.Screen name="Classroom" component={ClassroomScreen} options={{ title: "Salles", tabBarItemStyle: { display: 'none' }, tabBarIcon: ({ color, size }) => (<MaterialCommunityIcons name="school" size={size} color={color} />)}} />
+      <Tab.Screen name="StudentAttendance" component={StudentAttendanceScreen} options={{ title: "Présences", tabBarItemStyle: { display: 'none' }, tabBarIcon: ({ color, size }) => (<MaterialCommunityIcons name="school" size={size} color={color} />)}} />
       <Tab.Screen name="LiveNew" component={LiveNewScreen} options={{ unmountOnBlur: true, title: "LiveNew", tabBarItemStyle: { display: 'none' }, tabBarIcon: ({ color, size }) => (<MaterialCommunityIcons name="school" size={size} color={color} />)}} />
       <Tab.Screen name="Settings" component={SettingsScreen} options={{ title: "Paramètres", tabBarIcon: ({ color, size }) => (<MaterialCommunityIcons name="cog" size={size} color={color} />)}} />
     </Tab.Navigator>

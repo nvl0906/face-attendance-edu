@@ -64,7 +64,7 @@ const CHECK_TYPE_LABELS = {
 
 const LIVENESS_UI = {
   prompt_liveness: {
-    text: 'Clignez des yeux ou tournez légèrement la tête',
+    text: 'Clignez des yeux',
     icon: 'face-recognition',
     bg: 'rgba(15, 23, 42, 0.82)',
     border: '#38BDF8',
@@ -112,13 +112,28 @@ const DISTANCE_STATUSES = ['too_close', 'too_far', 'off_center'];
 const LOOP_TICK_MS = 1000;
 
 /* ── distance band (face size relative to the short side of the frame) ──────
-   Keep this slightly stricter than the server (MIN 0.25 / MAX 0.60) so honest
-   users are guided before the server ever has to reject them.                */
-const DIST_MIN           = 0.32;  // below → "too far"
-const DIST_MAX           = 0.55;  // above → "too close" (blocks the zoomed-replay attack)
-const CHECK_CENTER       = false; // enable after logging cx/cy to confirm they are 0–1 in your orientation
+   Server band is MIN 0.25 / MAX 0.60; keep this one stricter so honest users
+   are guided before the server has to reject them.
+
+   Why 0.30 – 0.42 (anti phone-replay tuning, estimates for a Redmi Note 9
+   class phone, body ≈ 77 × 162 mm, showing a selfie-style video):
+   - A real face in the oval at roughly 33–47 cm from the camera gives ≈ 0.30–0.42.
+   - A face shown on a phone screen is only ~5 cm wide, so the phone has to be
+     held very close to the lens to reach the same ratio. Once the ratio goes
+     above ~0.42 the phone's top/bottom edges start to leave the frame, which
+     hides the bezel from the server's screen/photo detector. Capping at 0.42
+     keeps the phone border inside the picture in most cases.
+   - Below 0.30 the face is too small for reliable recognition.
+
+   These numbers depend on the front camera's field of view, so calibrate:
+   set DEBUG_DIST = true, log the sizeRatio of a real face sitting comfortably
+   in the oval, then of a phone playing a video, and adjust DIST_MIN/MAX.     */
+const DIST_MIN           = 0.30;  // below → "too far"   (Rapprochez-vous)
+const DIST_MAX           = 0.42;  // above → "too close" (Éloignez-vous un peu)
+const CHECK_CENTER       = true;  // face centre must stay within CENTER_TOL of the frame centre (set DEBUG_DIST = true to verify cx/cy)
 const CENTER_TOL         = 0.20;  // allowed offset of face center from frame center
 const DIST_STABLE_FRAMES = 3;     // consecutive in-band frames before liveness starts
+const DEBUG_DIST         = false; // logs sizeRatio / cx / cy twice a second
 
 /* ── component ───────────────────────────────────────────────────────────── */
 
@@ -157,11 +172,11 @@ export default function LiveNewScreen({ route }) {
   const isLiveVerified  = useRef(false);
   const isProcessingRef = useRef(false);
   const hasBlinked      = useRef(false);
-  const hasTurnedHead   = useRef(false);
   const lastStatusRef   = useRef('idle');
   const distanceOk      = useRef(false);
   const stableFrames    = useRef(0);
   const holdUntil       = useRef(0);   // keeps a server-sent message visible for a moment
+  const lastDebugLog    = useRef(0);
 
   const isFocused  = useIsFocused();
   const navigation = useNavigation();
@@ -193,7 +208,6 @@ export default function LiveNewScreen({ route }) {
   const resetLiveness = () => {
     isLiveVerified.current = false;
     hasBlinked.current     = false;
-    hasTurnedHead.current  = false;
   };
 
   const playFeedbackAudio = (type) => {
@@ -228,7 +242,7 @@ export default function LiveNewScreen({ route }) {
   const { detectFaces, stopListeners } = useFaceDetector({
     performanceMode:    'accurate',
     landmarkMode:       'none',
-    classificationMode: 'all',
+    classificationMode: 'all',   // needed for the eye-open probabilities
     contourMode:        'none',
     minFaceSize:        0.15,
     trackingEnabled:    true,
@@ -258,7 +272,17 @@ export default function LiveNewScreen({ route }) {
         usersClearTimer.current = null;
       }
 
-      const { leftEyeOpen, rightEyeOpen, yaw, sizeRatio, cx, cy } = faceData;
+      const { leftEyeOpen, rightEyeOpen, sizeRatio, cx, cy } = faceData;
+
+      if (DEBUG_DIST) {
+        const t = Date.now();
+        if (t - lastDebugLog.current > 500) {
+          lastDebugLog.current = t;
+          console.log(
+            `📏 sizeRatio=${sizeRatio.toFixed(3)} cx=${cx.toFixed(2)} cy=${cy.toFixed(2)}`
+          );
+        }
+      }
 
       // ── Distance / framing check ──
       let distStatus = 'ok';
@@ -274,7 +298,7 @@ export default function LiveNewScreen({ route }) {
       if (isProcessingRef.current) return;
 
       if (!distanceOk.current) {
-        resetLiveness();                       // drop any half-done blink / head turn
+        resetLiveness();                       // drop any half-done blink
         if (!isHeld()) updateLivenessUI(distStatus);
         return;
       }
@@ -286,21 +310,14 @@ export default function LiveNewScreen({ route }) {
         updateLivenessUI('prompt_liveness');
       }
 
-      // Method A: Natural blink
+      // Natural blink: eyes closed, then open again
       if (leftEyeOpen < 0.25 && rightEyeOpen < 0.25) {
         hasBlinked.current = true;
       }
       const blinkPassed =
         hasBlinked.current && leftEyeOpen > 0.75 && rightEyeOpen > 0.75;
 
-      // Method B: Slight head turn (> 15°) followed by facing forward (< 10°)
-      if (Math.abs(yaw) > 15) {
-        hasTurnedHead.current = true;
-      }
-      const headTurnPassed =
-        hasTurnedHead.current && Math.abs(yaw) < 10;
-
-      if (!isLiveVerified.current && (blinkPassed || headTurnPassed)) {
+      if (!isLiveVerified.current && blinkPassed) {
         isLiveVerified.current = true;
         updateLivenessUI('verified');
       }
@@ -319,13 +336,18 @@ export default function LiveNewScreen({ route }) {
 
     // Orientation-agnostic: face size relative to the short side of the frame
     const sizeRatio = Math.sqrt(b.width * b.height) / Math.min(frame.width, frame.height);
-    const cx = (b.x + b.width  / 2) / frame.width;
-    const cy = (b.y + b.height / 2) / frame.height;
+    // The camera buffer is landscape (e.g. 1280x720) but the face bounds come back in
+    // portrait (upright) coordinates, so normalise by the portrait dimensions.
+    // Dividing by frame.width / frame.height here put the centre at the wrong spot
+    // (too high, and shifted to one side).
+    const dispW = Math.min(frame.width, frame.height);
+    const dispH = Math.max(frame.width, frame.height);
+    const cx = (b.x + b.width  / 2) / dispW;
+    const cy = (b.y + b.height / 2) / dispH;
 
     onFacesJS({
       leftEyeOpen:  f.leftEyeOpenProbability ?? 1,
       rightEyeOpen: f.rightEyeOpenProbability ?? 1,
-      yaw:          f.yawAngle ?? 0,
       sizeRatio,
       cx,
       cy,
@@ -704,5 +726,6 @@ const s = StyleSheet.create({
   },
   livenessText:    { fontSize: 13, fontWeight: '600' },
   guideWrap:       { ...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'center' },
-  guideOval:       { width: '58%', aspectRatio: 0.78, borderRadius: 999, borderWidth: 3, borderStyle: 'dashed' },
+  // Narrower than before (was 58%) so a face that fits the oval lands inside the 0.30–0.42 band
+  guideOval:       { width: '42%', aspectRatio: 0.78, borderRadius: 999, borderWidth: 3, borderStyle: 'dashed' },
 });

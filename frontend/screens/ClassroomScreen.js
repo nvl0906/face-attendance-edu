@@ -196,7 +196,11 @@ const ClassroomScreen = ({ route, navigation }) => {
   /* ── render a classroom student row ── */
   const renderStudent = ({ item, index }) => (
     <View style={s.studentRow}>
-      <View style={s.studentLeft}>
+      <TouchableOpacity
+        style={s.studentLeft}
+        activeOpacity={0.7}
+        onPress={() => navigation.navigate('StudentAttendance', { student: item, classroom })}
+      >
         <View style={s.rankBadge}>
           <Text style={s.rankText}>{index + 1}</Text>
         </View>
@@ -211,7 +215,7 @@ const ClassroomScreen = ({ route, navigation }) => {
           <Text style={s.studentName}>{item.fullname}</Text>
           <Text style={s.studentUsername}>@{item.username}</Text>
         </View>
-      </View>
+      </TouchableOpacity>
 
       <TouchableOpacity
         style={{ padding: 6 }}
@@ -343,26 +347,40 @@ const ClassroomScreen = ({ route, navigation }) => {
       {/* ── Body ── */}
       <View style={s.body}>
 
-        {/* Live Button */}
-        { compareTime(classroom) && students.length > 0 && (
-        <View style={s.liveButtonWrap}>
-          <TouchableOpacity style={s.liveButton} onPress={() => navigation.navigate('LiveNew', { classroom })} activeOpacity={0.8}>
-            <MaterialCommunityIcons name="video" size={18} color="#fff" />
-            <Text style={s.liveButtonText}>Démarrer la présence</Text>
-            <MaterialCommunityIcons name="arrow-right" size={16} color="#fff" />
-          </TouchableOpacity>
-        </View>
-        )}
+        {/* Action buttons row: Live (left) + Excel (right) */}
+        {students.length > 0 && (
+          <View style={s.actionsRow}>
+            {/* Live Button (left) */}
+            {compareTime(classroom) && !classroom.isonholiday && (
+              <TouchableOpacity
+                style={s.liveButton}
+                onPress={() => navigation.navigate('LiveNew', { classroom })}
+                activeOpacity={0.8}
+              >
+                <MaterialCommunityIcons name="video" size={18} color="#fff" />
+                <Text style={s.liveButtonText} numberOfLines={1}>Démarrer la présence</Text>
+                <MaterialCommunityIcons name="arrow-right" size={16} color="#fff" />
+              </TouchableOpacity>
+            )}
 
-        
-        {/* Excel Button */}
-        <View style={s.downloadButtonWrap}>
-          <TouchableOpacity style={s.downloadButton} onPress={downloadAndShare} activeOpacity={0.8}>
-            {loading && <ActivityIndicator color="#fff" />}
-            {!loading && <MaterialCommunityIcons name="download" size={18} color="#fff" />}
-            {!loading && <Text style={s.downloadButtonText}>Excel</Text>}
-          </TouchableOpacity>
-        </View>
+            {/* Excel Button (right) */}
+            <TouchableOpacity
+              style={[s.downloadButton, { marginLeft: 'auto' }]}
+              onPress={downloadAndShare}
+              disabled={loading}
+              activeOpacity={0.8}
+            >
+              {loading ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <>
+                  <MaterialCommunityIcons name="download" size={18} color="#fff" />
+                  <Text style={s.downloadButtonText}>Excel</Text>
+                </>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
 
         {/* Search bar */}
         <View style={s.searchWrap}>
@@ -568,39 +586,47 @@ const s = StyleSheet.create({
   },
   alreadyText: { fontSize: 12, fontWeight: '700', color: '#1D9E75' },
 
+  /* Action buttons row */
+  actionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginVertical: 10,
+    gap: 8,
+  },
+
   /* Live Button */
-  liveButtonWrap: { alignItems: 'center', marginVertical: 10 },
   liveButton: {
     backgroundColor: '#ff4757',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingVertical: 10,
-    paddingHorizontal: 20,
+    paddingHorizontal: 14,
     borderRadius: 25,
     shadowColor: '#000',
     shadowOpacity: 0.2,
     shadowRadius: 4,
     elevation: 3,
+    flexShrink: 1,
   },
-  liveButtonText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  liveButtonText: { color: '#fff', fontSize: 14, fontWeight: '700', flexShrink: 1 },
 
   /* Download Button */
-  downloadButtonWrap: { alignItems: 'center', marginVertical: 10 },
   downloadButton: {
     backgroundColor: '#24af2dff',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingVertical: 10,
-    paddingHorizontal: 20,
+    paddingHorizontal: 14,
     borderRadius: 25,
     shadowColor: '#000',
     shadowOpacity: 0.2,
     shadowRadius: 4,
     elevation: 3,
   },
-  downloadButtonText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  downloadButtonText: { color: '#fff', fontSize: 14, fontWeight: '700' },
 
   /* Empty & loading */
   centered: { flex: 1, justifyContent: 'center', alignItems: 'center', marginTop: 50 },
