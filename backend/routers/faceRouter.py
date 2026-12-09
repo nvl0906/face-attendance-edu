@@ -39,12 +39,12 @@ async def setup_profile(
     if not faces:
         raise HTTPException(
             status_code=422,
-            detail="No face detected — please use a clear, front-facing photo",
+            detail="Aucun visage détecté — veuillez utiliser une photo avec un seul visage",
         )
     if len(faces) > 1:
         raise HTTPException(
             status_code=422,
-            detail="Multiple faces detected — please use a solo photo",
+            detail="Beaucoup de visages détectés — veuillez utiliser une photo avec un seul visage",
         )
 
     existing = await db.table("student").select("profile").eq("id", user.userid).execute()
