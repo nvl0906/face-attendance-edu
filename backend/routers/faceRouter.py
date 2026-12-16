@@ -221,7 +221,7 @@ async def ws_recognize(ws: WebSocket, token: str = Query(...)):
                     cooldown.mark_locally(classroom_id, student_id, checked_val)
                     print(f"[WS] Attendance marked: {name}")
 
-                # Alert the React Native app if a spoof was blocked and no real match succeeded
+                # Alert the React Native app if a spoof was blocked and no real match succeeded.
                 if spoof_detected and not matches:
                     await ws.send_json({
                         "status": "spoof_detected",
